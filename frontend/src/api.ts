@@ -88,7 +88,7 @@ export const getFailedTrackers = () => fetch("/api/trackers/failed").then(json<s
 export type TrackerState = { running: boolean; last_run: string | null };
 export const getTrackerState = () => fetch("/api/trackers/state").then(json<TrackerState>);
 
-// 수집기(2325, Slack, 미리 쓰는 회신)를 바로 돌린다. 끝나기는 getTrackerState로 기다린다.
+// 수집기(2325, Slack, Claude Code)를 바로 돌린다. 끝나기는 getTrackerState로 기다린다.
 export const runTrackers = async () => {
   const response = await fetch("/api/trackers/run", { method: "POST" });
   const body = (await response.json().catch(() => ({}))) as { detail?: string };
