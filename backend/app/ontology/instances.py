@@ -681,3 +681,27 @@ def add_s3_context(graph: Graph, context_root: Path, configs: dict[str, str]) ->
                             graph.info_without_doc += 1
                         info = _info(graph, config, bot, item, source)
                         graph.link(step_id, info, "uses")
+
+
+def add_tools(graph: Graph, path: Path) -> None:
+    """유지보수 도구를 사례로 올린다. 출처는 지식/도구/도구.json(도구 설명글을 읽고 정리한 표).
+
+    도구가 무엇을 조회하고 바꾸는지는 개념 사이의 관계(tool looks_up, modifies)로 두고 사례끼리는 잇지 않는다.
+    도구는 개념의 종류를 다루지 사례 하나를 다루지 않기 때문이다. 에이전트 사례만 used_by 로 uses 를 잇는다.
+    부품(다른 도구가 import 해서만 쓰는 것)은 올리지 않는다.
+    """
+    if not path.is_file():
+        return
+    for tool in _read(path).get("tools") or []:
+        if tool.get("kind") == "부품":
+            continue
+        detail = _short(
+            f"{tool.get('what') or ''} [{tool.get('effect')}] 부르는 꼴: {tool.get('call')}"
+            + (f" 낡아 보임: {tool['stale']}" if tool.get("stale") else "")
+        )
+        node = graph.add(Node(f"tool:{tool['id']}", tool["name"], "tool", detail, "지식/도구/도구.json"))
+        for user in tool.get("used_by") or []:
+            agent = f"agent:{user}"
+            if agent in graph.nodes:
+                graph.link(agent, node, "uses")
+

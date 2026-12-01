@@ -23,6 +23,7 @@ from app.ontology.instances import (
     add_brand_map,
     add_brand_sheets,
     add_product_sheets,
+    add_tools,
     add_s3_context,
 )
 from app.ontology.instances_2325 import add_2325
@@ -71,6 +72,8 @@ def build(
         add_2325(graph, rows_2325, brands, customers)
     if chat:
         add_chat(graph, chat, brands)
+    # 에이전트 사례가 2325 행에서 생긴 뒤에 잇는다.
+    add_tools(graph, ontology_dir / "지식" / "도구" / "도구.json")
 
     unknown = {node.concept for node in graph.nodes.values()} - known
     if unknown:
