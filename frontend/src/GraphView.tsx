@@ -24,7 +24,12 @@ const GROUP_COLOR: Record<string, string> = {
   "봇 설정": "#7dc99b",
   "브랜드 지식": "#e879a6",
   작업: "#d9c26a",
+  "응대 흐름": "#f07167",
 };
+// 응대 흐름은 고객 한 턴이 도는 단계라 사례가 없는 게 정상이다. 빈 원 대신 네모로 그린다.
+const FLOW_GROUP = "응대 흐름";
+const isHollow = (node: { layer: string; count: number; group: string }) =>
+  node.layer === "concept" && node.count === 0 && node.group !== FLOW_GROUP;
 const C = {
   BG: "#1e1e1e",
   DIM_NODE: "#3a3a3a",
@@ -46,6 +51,8 @@ const MAX_FIT_ZOOM = 1.6;
 const NODE_ZOOM_LIMIT = 1.6;
 const INSTANCE_LINK = "instance_of";
 const CROWDED = 40;
+const INSTANCE_CHARGE = 0.08; // 사례가 밀어내는 힘은 개념의 이만큼
+const INSTANCE_DISTANCE = 28; // 사례와 그 개념 사이 선 길이
 const STORAGE_KEY = "pao.graph.settings";
 const PANEL_KEY = "pao.graph.panel";
 
@@ -232,6 +239,8 @@ export function GraphView() {
   const [gapsText, setGapsText] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(0);
   const [totals, setTotals] = useState<Record<string, number>>({});
+  // 사례를 펼친 개념. 오른쪽 칸 버튼과 두 번 누르기가 펼치기와 접기를 번갈아 한다.
+  const [openConcepts, setOpenConcepts] = useState<Set<string>>(new Set());
   const [depth, setDepth] = useState(0); // 0 = 전체, 1, 2 = 고른 노드 주변만
   const [settings, setSettingsState] = useState<Settings>(() => ({
     ...DEFAULTS,
@@ -346,6 +355,31 @@ export function GraphView() {
     setSelected(null);
     setDepth(0);
     setTotals({});
+    setOpenConcepts(new Set());
+    setExpanded((value) => value + 1);
+  };
+
+  // 한 개념의 사례만 걷는다. 그 사례에서 펼친 주변 가운데 다른 개념의 사례는 남는다.
+  const collapseConcept = (conceptId: string) => {
+    const removed = new Set<string>();
+    for (const [id, node] of nodes.current) {
+      if (node.layer === "instance" && node.instance?.concept === conceptId) {
+        nodes.current.delete(id);
+        removed.add(id);
+      }
+    }
+    for (const [key, link] of links.current) {
+      if (removed.has(endId(link.source)) || removed.has(endId(link.target))) links.current.delete(key);
+    }
+    if (selected && removed.has(selected)) {
+      setSelected(null);
+      setDepth(0);
+    }
+    setOpenConcepts((prev) => {
+      const next = new Set(prev);
+      next.delete(conceptId);
+      return next;
+    });
     setExpanded((value) => value + 1);
   };
 
@@ -394,8 +428,32 @@ export function GraphView() {
     const frame = requestAnimationFrame(() => {
       const graphRef = fg.current;
       if (!graphRef) return;
-      graphRef.d3Force("charge")?.strength(-settings.charge);
-      graphRef.d3Force("link")?.distance(settings.linkDistance);
+      // 사례가 개념만큼 밀어내면 펼친 묶음 전체가 큰 덩어리로 본 그래프를 밀어내 멀리 떨어진다.
+      // 사례는 약하게 밀고, 자기 개념에는 짧고 세게 묶는다.
+      graphRef
+        .d3Force("charge")
+        ?.strength((raw: unknown) =>
+          (raw as Node).layer === "instance" ? -settings.charge * INSTANCE_CHARGE : -settings.charge,
+        );
+      // d3 기본 선 세기는 1 / 양 끝 중 적은 선 수라서, 사례를 펼친 개념은 사례 선 때문에 본 그래프와의
+      // 선이 거의 힘을 잃는다. 선 수를 셀 때 사례 선은 뺀다.
+      const own = new Map<string, number>();
+      for (const link of data.links) {
+        if (link.name === INSTANCE_LINK) continue;
+        for (const end of [endId(link.source), endId(link.target)]) own.set(end, (own.get(end) ?? 0) + 1);
+      }
+      graphRef
+        .d3Force("link")
+        ?.distance((raw: unknown) =>
+          (raw as Link).name === INSTANCE_LINK ? INSTANCE_DISTANCE : settings.linkDistance,
+        )
+        .strength((raw: unknown) => {
+          const link = raw as Link;
+          if (link.name === INSTANCE_LINK) return 1;
+          const s = own.get(endId(link.source)) ?? 1;
+          const t = own.get(endId(link.target)) ?? 1;
+          return 1 / Math.max(1, Math.min(s, t));
+        });
       const center = graphRef.d3Force("center") as unknown as { strength?: (value: number) => void } | undefined;
       center?.strength?.(settings.center);
       graphRef.d3ReheatSimulation();
@@ -429,7 +487,7 @@ export function GraphView() {
   const focusCrowded = !!focus && (neighbors.get(focus)?.size ?? 0) > CROWDED;
   const needle = query.trim().toLowerCase();
   const isLit = (node: Node) => {
-    if (gapsOn) return node.layer === "concept" && node.count === 0;
+    if (gapsOn) return isHollow(node);
     if (needle) return node.label.toLowerCase().includes(needle);
     if (!focus) return true;
     return node.id === focus || (neighbors.get(focus)?.has(node.id) ?? false);
@@ -482,6 +540,7 @@ export function GraphView() {
       .then((expansion) => {
         merge(expansion);
         setTotals((prev) => ({ ...prev, [concept.id]: expansion.total }));
+        setOpenConcepts((prev) => new Set(prev).add(concept.id));
       })
       .catch((cause: Error) => setError(cause.message));
   };
@@ -492,9 +551,10 @@ export function GraphView() {
       .catch((cause: Error) => setError(cause.message));
   };
 
-  // 두 번 누르면 개념은 사례를, 사례는 주변을 펼친다.
+  // 두 번 누르면 개념은 사례를 펼치거나 접고, 사례는 주변을 펼친다.
   const expand = (node: Node) => {
-    if (node.concept && node.concept.count > 0) expandConcept(node.concept);
+    if (node.concept && openConcepts.has(node.concept.id)) collapseConcept(node.concept.id);
+    else if (node.concept && node.concept.count > 0) expandConcept(node.concept);
     if (node.instance) expandInstance(node.id);
   };
 
@@ -597,7 +657,7 @@ export function GraphView() {
               onClick={collapse}
               className="rounded-md border border-line bg-panel/90 px-2 py-1 text-xs text-muted hover:text-accent"
             >
-              사례 접기
+              사례 모두 접기
             </button>
           )}
           {depth > 0 && current && (
@@ -726,7 +786,7 @@ export function GraphView() {
 
         {error && <div className="absolute left-3 top-12 z-10 text-sm text-warn">{error}</div>}
         <div className="pointer-events-none absolute bottom-3 left-3 z-10 text-xs text-muted">
-          속이 빈 원은 사례가 없는 개념, 점선은 확정 못 한 관계, 두 번 누르면 펼치기
+          속이 빈 원은 사례가 없는 개념, 네모는 응대 흐름 단계, 점선은 확정 못 한 관계, 두 번 누르면 펼치기
         </div>
 
         {size.width > 0 && (
@@ -850,8 +910,9 @@ export function GraphView() {
                 ctx.fill();
               }
               ctx.beginPath();
-              ctx.arc(x, y, r, 0, 2 * Math.PI);
-              if (node.layer === "concept" && node.count === 0) {
+              if (node.group === FLOW_GROUP) ctx.rect(x - r * 0.85, y - r * 0.85, r * 1.7, r * 1.7);
+              else ctx.arc(x, y, r, 0, 2 * Math.PI);
+              if (isHollow(node)) {
                 ctx.fillStyle = C.BG;
                 ctx.fill();
                 ctx.strokeStyle = color;
@@ -942,13 +1003,22 @@ export function GraphView() {
                   <dt className="text-muted">정본</dt>
                   <dd className="break-words">{detail.owner}</dd>
                 </dl>
-                {detail.count > 0 ? (
+                {openConcepts.has(detail.id) ? (
+                  <button
+                    onClick={() => collapseConcept(detail.id)}
+                    className="mb-3 w-full rounded border border-accent/50 bg-accent/10 px-2 py-1 text-sm text-accent hover:bg-accent/20"
+                  >
+                    사례 접기
+                  </button>
+                ) : detail.count > 0 ? (
                   <button
                     onClick={() => expandConcept(detail)}
                     className="mb-3 w-full rounded border border-line bg-raised px-2 py-1 text-sm hover:border-accent hover:text-accent"
                   >
                     사례 펼치기 ({detail.count.toLocaleString()}개)
                   </button>
+                ) : detail.group === FLOW_GROUP ? (
+                  <div className="mb-3 text-xs text-muted">응대 흐름 단계라 사례가 없어요. 턴 하나가 이 흐름을 한 번 돌아요.</div>
                 ) : (
                   <div className="mb-3 text-xs text-warn">아직 사례를 가져오지 못한 개념이에요.</div>
                 )}
