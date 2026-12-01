@@ -16,6 +16,9 @@ config_tree는 지금 운영 설정이라 그 건을 고친 뒤의 내용이다.
 실행: uv run python -m app.ontology.trial case:Xcs_... [case:Xcs_...]
       uv run python -m app.ontology.trial --set 시험건.yaml --round 9차_시험건 [--parallel 3]
       uv run python -m app.ontology.trial --judge 9차_시험건 [--set 시험건.yaml]
+      uv run python -m app.ontology.trial --set 시험건.yaml --round 11차_기준 --baseline
+--baseline은 온톨로지 없이 푸는 기준 시험이다. 2325 건 내용(피드백, 브랜드, 대화 id)과 그때 읽는
+도구 여섯 개만 준다. 고칠 대상 id 점수는 뜻이 없고 진단 판정으로 견준다.
 결과: <PAO_ONTOLOGY_DIR>/검증/[<회차>/]<날짜>_<건>.md, 회차를 주면 <회차>/점수.md
 --judge는 에이전트를 다시 돌리지 않고 지난 결과 파일만 다시 판정한다.
 """
@@ -48,7 +51,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.config import get_settings
 from app.ontology import live
 from app.ontology.concepts import load_concepts, load_verbs
-from app.ontology.prompts import JUDGE_SYSTEM, TRIAL_SYSTEM
+from app.ontology.prompts import BASELINE_SYSTEM, JUDGE_SYSTEM, TRIAL_SYSTEM
 from app.trackers.maintenance import connect
 
 log = logging.getLogger(__name__)
@@ -438,14 +441,43 @@ def ontology_tools(view: OntologyView, cutoff: dict[str, int]) -> list[Any]:
     ]
 
 
+def case_brief(data: dict[str, Any], case_id: str) -> str:
+    """기준 시험에서 처음 주는 것: 2325 건 내용과 브랜드, 대화 id.
+
+    문제 턴(온톨로지가 이은 것)은 주지 않는다.
+    """
+    nodes = {n["id"]: n for n in data["nodes"]}
+    case = nodes[case_id]
+    brands, conversations = [], []
+    for link in data["links"]:
+        if link["source"] != case_id:
+            continue
+        if link["target"].startswith("brand:"):
+            brands.append(nodes.get(link["target"], {}).get("label", link["target"]))
+        elif link["target"].startswith("conversation:"):
+            conversations.append(link["target"])
+    return "\n".join(
+        [
+            f"건: {case['label']}",
+            f"브랜드: {', '.join(brands) or '모름'}",
+            f"대화 id: {', '.join(conversations) or '없음'}",
+            "피드백과 건 내용:",
+            case.get("detail") or "",
+        ]
+    )
+
+
 async def run_trial(
-    view: OntologyView, case_id: str, cutoff: dict[str, int]
+    view: OntologyView, case_id: str, cutoff: dict[str, int], brief: str = ""
 ) -> tuple[TrialResult | None, list[str], str]:
+    """brief 를 주면 기준 시험이다. 온톨로지 조회 네 개를 빼고 그때 읽는 도구만 준다."""
     tools = ontology_tools(view, cutoff)
+    if brief:
+        tools = tools[4:]
     server = create_sdk_mcp_server("onto", tools=tools)
     options = ClaudeAgentOptions(
         model=MODEL,
-        system_prompt=TRIAL_SYSTEM,
+        system_prompt=BASELINE_SYSTEM if brief else TRIAL_SYSTEM,
         tools=[],
         setting_sources=[],
         mcp_servers={"onto": server},
@@ -457,6 +489,8 @@ async def run_trial(
     calls: list[str] = []
     result: ResultMessage | None = None
     prompt = f"건 {case_id}를 처리해 줘. 도구로 직접 찾아보고 결과를 형식에 맞춰 내."
+    if brief:
+        prompt = f"이 건을 처리해 줘. 도구로 직접 찾아보고 결과를 형식에 맞춰 내.\n\n{brief}"
     async for message in query(prompt=prompt, options=options):
         if isinstance(message, AssistantMessage):
             for block in message.content:
@@ -927,6 +961,7 @@ async def run_case(
     definitions: dict[str, str],
     categories: dict[str, str],
     out_dir: Path,
+    baseline: bool = False,
 ) -> Outcome:
     data_nodes = {n["id"]: n for n in data["nodes"]}
     case_id = trial.case
@@ -940,7 +975,8 @@ async def run_case(
         len(before),
         len(changed),
     )
-    result, calls, status = await run_trial(view, case_id, turn_cutoff(data, case_id))
+    brief = case_brief(data, case_id) if baseline else ""
+    result, calls, status = await run_trial(view, case_id, turn_cutoff(data, case_id), brief)
     text, score = report(
         data_nodes[case_id], data_nodes, hidden, changed, categories, result, calls, status
     )
@@ -953,7 +989,9 @@ async def run_case(
     return Outcome(trial, name, score, len(calls), status, verdict.verdict if verdict else "")
 
 
-async def main_async(trials: list[TrialCase], round_name: str = "", parallel: int = 1) -> None:
+async def main_async(
+    trials: list[TrialCase], round_name: str = "", parallel: int = 1, baseline: bool = False
+) -> None:
     root = get_settings().ontology_dir
     data, concepts, definitions = load_ontology()
     categories = step_categories(data)
@@ -964,7 +1002,9 @@ async def main_async(trials: list[TrialCase], round_name: str = "", parallel: in
     async def one(trial: TrialCase) -> Outcome | None:
         async with gate:
             try:
-                return await run_case(trial, data, concepts, definitions, categories, out_dir)
+                return await run_case(
+                    trial, data, concepts, definitions, categories, out_dir, baseline
+                )
             except Exception as exc:  # 한 건이 실패해도 나머지 건은 돈다
                 log.warning("trial %s failed: %s", trial.case, exc)
                 return None
@@ -1036,6 +1076,11 @@ def main() -> None:
     parser.add_argument("--round", default="", help="회차 폴더 이름. 주면 점수표도 쓴다")
     parser.add_argument("--parallel", type=int, default=1, help="동시에 돌릴 건 수")
     parser.add_argument("--judge", default="", help="이 회차의 결과 파일만 다시 판정한다")
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="기준 시험: 온톨로지 조회 도구를 빼고 2325 건 내용과 그때 읽는 도구만 준다",
+    )
     args = parser.parse_args()
     trials = [TrialCase(c) for c in args.cases]
     if args.set:
@@ -1049,7 +1094,7 @@ def main() -> None:
         return
     if not trials:
         parser.error("건이나 --set이 있어야 한다")
-    asyncio.run(main_async(trials, args.round, args.parallel))
+    asyncio.run(main_async(trials, args.round, args.parallel, args.baseline))
 
 
 if __name__ == "__main__":
