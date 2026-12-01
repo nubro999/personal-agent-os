@@ -117,6 +117,7 @@ async def test_spa_serves_index_for_app_routes_but_not_unknown_api(
     assert (await client.get("/icon.svg")).text == "<svg/>"
     assert (await client.get("/api/nope")).status_code == 404
     assert "Personal OS" in (await client.get("/..%2f..%2fetc%2fpasswd")).text
+    assert (await client.get("/")).headers["cache-control"] == "no-cache"
 
 
 async def test_lists_and_dismisses_drafts(client: AsyncClient, owner: str) -> None:

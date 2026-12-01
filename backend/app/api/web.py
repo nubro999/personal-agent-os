@@ -28,4 +28,6 @@ async def spa(path: str, settings: Settings = Depends(get_settings)) -> FileResp
     index = dist / "index.html"
     if not index.is_file():
         raise HTTPException(503, "frontend is not built; run pnpm build in frontend/")
-    return FileResponse(index)
+    # 빌드마다 번들 이름이 바뀌고 옛 번들은 지워진다. 브라우저가 옛 index를 쥐고 있으면
+    # 없는 번들을 불러 빈 화면이 되므로, index는 매번 서버에 확인하게 한다.
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})
